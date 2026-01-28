@@ -209,6 +209,8 @@ async def openai_complete_if_cache(
     use_azure: bool = False,
     azure_deployment: str | None = None,
     api_version: str | None = None,
+    response_format: type = None,
+    use_vllm_guided_json: bool = False,
     **kwargs: Any,
 ) -> str:
     """Complete a prompt using OpenAI's API with caching support and Chain of Thought (COT) integration.
@@ -251,6 +253,10 @@ async def openai_complete_if_cache(
         api_version: Azure OpenAI API version (e.g., "2024-02-15-preview"). Only used
             when use_azure=True. If not specified, falls back to AZURE_OPENAI_API_VERSION
             environment variable.
+        response_format: Pydantic BaseModel class for structured output. Can be used with
+            OpenAI's response_format or vLLM's guided_json depending on use_vllm_guided_json flag.
+        use_vllm_guided_json: If True, uses vLLM's guided_json via extra_body instead of
+            OpenAI's response_format. Enables constrained decoding for guaranteed schema compliance.
         **kwargs: Additional keyword arguments to pass to the OpenAI API.
             Special kwargs:
             - openai_client_configs: Dict of configuration options for the AsyncOpenAI client.
@@ -277,12 +283,16 @@ async def openai_complete_if_cache(
 
     # Remove special kwargs that shouldn't be passed to OpenAI
     kwargs.pop("hashing_kv", None)
+    kwargs.pop("use_vllm_guided_json", None)
 
     # Extract client configuration options
     client_configs = kwargs.pop("openai_client_configs", {})
 
-    # Handle keyword extraction mode
-    if keyword_extraction:
+    # Handle structured output with response_format
+    if response_format is not None:
+        kwargs["response_format"] = response_format
+        logger.debug(f"Using OpenAI response_format with model: {response_format.__name__}")
+    elif keyword_extraction:
         kwargs["response_format"] = GPTKeywordExtractionFormat
 
     # Create the OpenAI client (supports both OpenAI and Azure)
@@ -325,12 +335,17 @@ async def openai_complete_if_cache(
     api_model = azure_deployment if use_azure and azure_deployment else model
 
     try:
-        # Don't use async with context manager, use client directly
-        if "response_format" in kwargs:
+        # Use create() for vLLM with extra_body (guided_json), parse() for OpenAI response_format
+        if "extra_body" in kwargs and "guided_json" in kwargs.get("extra_body", {}):
+            response = await openai_async_client.chat.completions.create(
+                model=api_model, messages=messages, **kwargs
+            )
+        elif "response_format" in kwargs:
             response = await openai_async_client.chat.completions.parse(
                 model=api_model, messages=messages, **kwargs
             )
         else:
+            # Standard mode: use create()
             response = await openai_async_client.chat.completions.create(
                 model=api_model, messages=messages, **kwargs
             )
@@ -543,12 +558,19 @@ async def openai_complete_if_cache(
 
             message = response.choices[0].message
 
-            # Handle parsed responses (structured output via response_format)
-            # When using beta.chat.completions.parse(), the response is in message.parsed
+            # Handle different response formats
+            final_content = ""
+            
+            # Handle parsed responses (OpenAI structured output via response_format)
             if hasattr(message, "parsed") and message.parsed is not None:
-                # Serialize the parsed structured response to JSON
                 final_content = message.parsed.model_dump_json()
-                logger.debug("Using parsed structured response from API")
+                logger.debug("Using parsed structured response from OpenAI API")
+            
+            # Handle vLLM guided_json responses (JSON string in content)
+            elif "extra_body" in kwargs and "guided_json" in kwargs.get("extra_body", {}):
+                final_content = message.content
+                logger.debug("Using vLLM guided_json response (JSON string)")
+            
             else:
                 # Handle regular content responses
                 content = getattr(message, "content", None)

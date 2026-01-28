@@ -9,6 +9,31 @@ class GPTKeywordExtractionFormat(BaseModel):
     low_level_keywords: list[str]
 
 
+class EntityRecord(BaseModel):
+    """Single entity extraction record."""
+    entity_name: str
+    entity_type: str
+    entity_description: str
+
+
+class RelationRecord(BaseModel):
+    """Single relation extraction record."""
+    source_entity: str
+    target_entity: str
+    relationship_keywords: str
+    relationship_description: str
+
+
+class GPTEntityExtractionFormat(BaseModel):
+    """Structured format for entity and relationship extraction.
+    
+    This schema enforces the output structure for entity extraction,
+    replacing the tuple-delimiter based parsing with JSON schema validation.
+    """
+    entities: list[EntityRecord]
+    relationships: list[RelationRecord]
+
+
 class KnowledgeGraphNode(BaseModel):
     id: str
     labels: list[str]

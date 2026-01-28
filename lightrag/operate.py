@@ -65,6 +65,7 @@ from lightrag.constants import (
     DEFAULT_MAX_FILE_PATHS,
     DEFAULT_ENTITY_NAME_MAX_LENGTH,
 )
+from lightrag.types import GPTEntityExtractionFormat
 from lightrag.kg.shared_storage import get_storage_keyed_lock
 import time
 from dotenv import load_dotenv
@@ -916,19 +917,93 @@ async def _process_extraction_result(
     completion_delimiter: str = "<|COMPLETE|>",
 ) -> tuple[dict, dict]:
     """Process a single extraction result (either initial or gleaning)
+    
+    Supports both structured JSON (from guided_json) and delimiter-based formats.
+    
     Args:
-        result (str): The extraction result to process
+        result (str): The extraction result to process (JSON string or delimiter-based)
         chunk_key (str): The chunk key for source tracking
         file_path (str): The file path for citation
-        tuple_delimiter (str): Delimiter for tuple fields
+        tuple_delimiter (str): Delimiter for tuple fields (delimiter-based mode only)
         record_delimiter (str): Delimiter for records
-        completion_delimiter (str): Delimiter for completion
+        completion_delimiter (str): Delimiter for completion (delimiter-based mode only)
     Returns:
         tuple: (nodes_dict, edges_dict) containing the extracted entities and relationships
     """
     maybe_nodes = defaultdict(list)
     maybe_edges = defaultdict(list)
+    
+    # Try to parse as JSON first (guided_json mode)
+    try:
+        parsed_json = json.loads(result)
+        
+        # Validate that it has the expected structure
+        if isinstance(parsed_json, dict) and ("entities" in parsed_json or "relationships" in parsed_json):
+            logger.debug(f"{chunk_key}: Processing guided JSON extraction result")
+            
+            # Process entities from JSON
+            for entity in parsed_json.get("entities", []):
+                entity_name = entity.get("entity_name", "").strip()
+                entity_type = entity.get("entity_type", "").strip()
+                entity_description = entity.get("entity_description", "").strip()
+                
+                if not entity_name or not entity_type:
+                    continue
+                
+                # Sanitize and validate
+                entity_name = sanitize_and_normalize_extracted_text(entity_name, remove_inner_quotes=True)
+                entity_type = sanitize_and_normalize_extracted_text(entity_type, remove_inner_quotes=True)
+                entity_description = sanitize_and_normalize_extracted_text(entity_description)
+                
+                if entity_name and entity_type and entity_description:
+                    entity_dict = dict(
+                        entity_name=entity_name,
+                        entity_type=entity_type.replace(" ", "").lower(),
+                        description=entity_description,
+                        source_id=chunk_key,
+                        file_path=file_path,
+                        timestamp=timestamp,
+                    )
+                    maybe_nodes[entity_name].append(entity_dict)
+            
+            # Process relationships from JSON
+            for relation in parsed_json.get("relationships", []):
+                src = relation.get("source_entity", "").strip()
+                tgt = relation.get("target_entity", "").strip()
+                keywords = relation.get("relationship_keywords", "").strip()
+                description = relation.get("relationship_description", "").strip()
+                
+                if not src or not tgt:
+                    continue
+                
+                # Sanitize
+                src = sanitize_and_normalize_extracted_text(src, remove_inner_quotes=True)
+                tgt = sanitize_and_normalize_extracted_text(tgt, remove_inner_quotes=True)
+                keywords = sanitize_and_normalize_extracted_text(keywords, remove_inner_quotes=True)
+                description = sanitize_and_normalize_extracted_text(description)
+                
+                if src and tgt and description:
+                    edge_key = (src, tgt)
+                    edge_dict = dict(
+                        src_id=src,
+                        tgt_id=tgt,
+                        description=description,
+                        keywords=keywords,
+                        source_id=chunk_key,
+                        file_path=file_path,
+                        timestamp=timestamp,
+                    )
+                    maybe_edges[edge_key].append(edge_dict)
+            
+            logger.debug(f"{chunk_key}: Extracted {len(maybe_nodes)} entities and {len(maybe_edges)} relationships from JSON")
+            return maybe_nodes, maybe_edges
+            
+    except (json.JSONDecodeError, KeyError, TypeError):
+        # Not JSON or invalid structure, fall back to delimiter-based parsing
+        logger.debug(f"{chunk_key}: Not JSON format, using delimiter-based parsing")
+        pass
 
+    # Original delimiter-based parsing logic
     if completion_delimiter not in result:
         logger.warning(
             f"{chunk_key}: Complete delimiter can not be found in extraction result"
@@ -2842,14 +2917,28 @@ async def extract_entities(
             "entity_continue_extraction_user_prompt"
         ].format(**{**context_base, "input_text": content})
 
+        # Check if vLLM guided JSON is enabled
+        use_guided_json = global_config.get("use_vllm_guided_json", False)
+        
+        # Prepare kwargs for LLM call
+        extraction_kwargs = {
+            "system_prompt": entity_extraction_system_prompt,
+            "llm_response_cache": llm_response_cache,
+            "cache_type": "extract",
+            "chunk_id": chunk_key,
+            "cache_keys_collector": cache_keys_collector,
+        }
+        
+        # Add guided JSON parameters if enabled
+        if use_guided_json:
+            extraction_kwargs["response_format"] = GPTEntityExtractionFormat
+            extraction_kwargs["use_vllm_guided_json"] = True
+            logger.debug(f"Using vLLM guided JSON for entity extraction on chunk: {chunk_key}")
+
         final_result, timestamp = await use_llm_func_with_cache(
             entity_extraction_user_prompt,
             use_llm_func,
-            system_prompt=entity_extraction_system_prompt,
-            llm_response_cache=llm_response_cache,
-            cache_type="extract",
-            chunk_id=chunk_key,
-            cache_keys_collector=cache_keys_collector,
+            **extraction_kwargs
         )
 
         history = pack_user_ass_to_openai_messages(
@@ -2868,15 +2957,24 @@ async def extract_entities(
 
         # Process additional gleaning results only 1 time when entity_extract_max_gleaning is greater than zero.
         if entity_extract_max_gleaning > 0:
+            # Prepare gleaning kwargs (reuse guided JSON settings)
+            gleaning_kwargs = {
+                "system_prompt": entity_extraction_system_prompt,
+                "llm_response_cache": llm_response_cache,
+                "history_messages": history,
+                "cache_type": "extract",
+                "chunk_id": chunk_key,
+                "cache_keys_collector": cache_keys_collector,
+            }
+            
+            if use_guided_json:
+                gleaning_kwargs["response_format"] = GPTEntityExtractionFormat
+                gleaning_kwargs["use_vllm_guided_json"] = True
+            
             glean_result, timestamp = await use_llm_func_with_cache(
                 entity_continue_extraction_user_prompt,
                 use_llm_func,
-                system_prompt=entity_extraction_system_prompt,
-                llm_response_cache=llm_response_cache,
-                history_messages=history,
-                cache_type="extract",
-                chunk_id=chunk_key,
-                cache_keys_collector=cache_keys_collector,
+                **gleaning_kwargs
             )
 
             # Process gleaning result separately with file path
@@ -3303,7 +3401,7 @@ async def extract_keywords_only(
         f"[extract_keywords] Sending to LLM: {len_of_prompts:,} tokens (Prompt: {len_of_prompts})"
     )
 
-    # 4. Call the LLM for keyword extraction
+    # 4. Call the LLM for keyword extraction with guided_json
     if param.model_func:
         use_model_func = param.model_func
     else:
@@ -3311,18 +3409,28 @@ async def extract_keywords_only(
         # Apply higher priority (5) to query relation LLM function
         use_model_func = partial(use_model_func, _priority=5)
 
-    result = await use_model_func(kw_prompt, keyword_extraction=True)
+    # Import schema for guided_json
+    from lightrag.types import GPTKeywordExtractionFormat
+    
+    # Prepare guided_json for vLLM
+    json_schema = GPTKeywordExtractionFormat.model_json_schema()
+    extra_body = {
+        "guided_json": json_schema,
+        "guided_decoding_backend": "xgrammar"
+    }
+    
+    result = await use_model_func(kw_prompt, extra_body=extra_body)
 
-    # 5. Parse out JSON from the LLM response
+    # 5. Parse JSON from the LLM response
     result = remove_think_tags(result)
     try:
-        keywords_data = json_repair.loads(result)
+        keywords_data = json.loads(result)
         if not keywords_data:
-            logger.error("No JSON-like structure found in the LLM respond.")
+            logger.error("No JSON-like structure found in LLM response")
             return [], []
     except json.JSONDecodeError as e:
         logger.error(f"JSON parsing error: {e}")
-        logger.error(f"LLM respond: {result}")
+        logger.error(f"LLM response: {result}")
         return [], []
 
     hl_keywords = keywords_data.get("high_level_keywords", [])
